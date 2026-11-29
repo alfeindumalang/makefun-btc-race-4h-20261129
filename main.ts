@@ -36,7 +36,7 @@
 //     allows 25%).
 // Layout of this file: the tuning knobs (LIVE) and the fitted plan
 // (PLAN) up top, the small helpers next, then the two lanes
-// (devTrade for the plan, raceTrade for the live race), and the
+// (devTrade for the plan, liveTrade for the live race), and the
 // harness wiring at the bottom.
 
 import { runBars } from './vendor/makefun-bars.ts';
@@ -92,42 +92,44 @@ function heldQty(s: BarsState): bigint {
   return s.positions.get(TICKER)?.qty ?? 0n;
 }
 
-// The smallest quantity worth `notional` quote units at `price`
-// (a partial sell below the race's minimum notional is rejected, so a
-// sell must clear it — or empty the whole position, which is exempt).
-function minQtyFor(s: BarsState, notional: bigint, price: number): bigint {
-  const sym = s.hello.symbols.find((x) => x.symbol === TICKER);
-  if (sym === undefined) return 0n;
-  const exp = BigInt(sym.qty_scale + sym.price_scale - s.hello.capital.quote_scale);
-  const num = notional * 10n ** exp;
+// The smallest quantity that still clears a `notional` worth of quote
+// units at `price` (a partial sell under the race's floor is rejected,
+// unless it empties the whole book, which the floor does not touch).
+function minUnitsFor(s: BarsState, notional: bigint, price: number): bigint {
+  const meta = s.hello.symbols.find((x) => x.symbol === TICKER);
+  if (meta === undefined) return 0n;
+  const shift = BigInt(meta.qty_scale + meta.price_scale - s.hello.capital.quote_scale);
+  const scaled = notional * 10n ** shift;
   const p = BigInt(price);
-  return p === 0n ? 0n : (num + p - 1n) / p;
+  if (p === 0n) return 0n;
+  return (scaled + p - 1n) / p;
 }
 
-// One tranche's worth of the position, raised to the minimum notional
-// when a single tranche has slipped under it, and capped at the whole
-// position (a full sell is always accepted, however small).
-function sellQty(s: BarsState, held: bigint, closePx: number): bigint {
-  const one = tranches <= 1 ? held : held / BigInt(tranches);
-  const min = minQtyFor(s, BigInt(s.hello.fees.min_notional_quote_units), closePx);
-  const out = one > min ? one : min;
-  return out > held ? held : out;
+// How much of the book to offer on a sell: one tranche's even share,
+// lifted to the race's minimum notional when that share has slipped
+// under it, and never more than the book holds (a full exit always
+// clears, however small it is).
+function sellUnits(s: BarsState, held: bigint, closePx: number): bigint {
+  const share = tranches <= 1 ? held : held / BigInt(tranches);
+  const floor = minUnitsFor(s, BigInt(s.hello.fees.min_notional_quote_units), closePx);
+  const want = share > floor ? share : floor;
+  return want > held ? held : want;
 }
 
-// The open gain on the whole book, in basis points on its cost.
-// Zero when flat, or when the position has no cost basis.
-function bookPnlBps(s: BarsState): number {
+// What the open book is worth against what it cost, in basis points.
+// Flat books, and books with no cost basis, read as zero.
+function bookGainBps(s: BarsState): number {
   const pos = s.positions.get(TICKER);
-  if (!pos || pos.qty === 0n) return 0;
+  if (pos === undefined || pos.qty === 0n) return 0;
   if (pos.cost === 0n) return 0;
-  const worth = s.value(TICKER, pos.qty);
-  return Number(((worth - pos.cost) * 10_000n) / pos.cost);
+  const now = s.value(TICKER, pos.qty);
+  return Number(((now - pos.cost) * 10_000n) / pos.cost);
 }
 
-// The equity drawdown off its peak so far, in basis points. The peak
-// is refreshed here, so this is called once per bar, before any
-// decision that reads the drawdown.
-function drawdownBps(s: BarsState): number {
+// How far equity has slipped from its high-water mark, in basis
+// points. The mark is refreshed here, so call this once per bar,
+// before any leg that reads the drawdown.
+function peakDrawdownBps(s: BarsState): number {
   if (s.equity > equityTop) equityTop = s.equity;
   if (equityTop === 0n) return 0;
   return Number(((equityTop - s.equity) * 10_000n) / equityTop);
@@ -161,63 +163,64 @@ function devTrade(s: BarsState, closeMs: number): OrderInput[] {
   return [] as OrderInput[];
 }
 
-// --- LIVE lane: market-make a tight band around the moving average ---
+// --- LIVE lane: quote a tight band around the moving average ---
 
-// Fold the new close into the rolling history and hand back the
-// 30-bar average of closes, or zero while the trail is still short.
-function bandAverage(): number {
-  if (closeTrail.length < LIVE.smaBars) return 0;
-  let sum = 0;
-  for (let i = closeTrail.length - LIVE.smaBars; i < closeTrail.length; i++) sum += closeTrail[i];
-  return sum / LIVE.smaBars;
+// Roll the fresh close into the trail and read the 30-bar mean of
+// closes; zero while the trail is still too short to span it.
+function liveSma(): number {
+  const n = LIVE.smaBars;
+  if (closeTrail.length < n) return 0;
+  let total = 0;
+  for (let i = closeTrail.length - n; i < closeTrail.length; i += 1) total += closeTrail[i];
+  return total / n;
 }
 
-// Notice when a fill landed at this bar's open and keep the tranche
-// count in step with the position: a buy that filled adds one, a sell
-// that filled takes one away, and a flat book holds none.
-function syncTranches(held: bigint): void {
+// Keep the tranche tally honest after a fill lands at this bar's
+// open: a buy that filled adds one, a sell that filled drops one,
+// and an empty book carries none.
+function countFills(held: bigint): void {
   if (held > lastHeld) tranches += 1;
-  if (held < lastHeld) tranches = Math.max(0, tranches - 1);
+  if (held < lastHeld && tranches > 0) tranches -= 1;
   if (held === 0n) tranches = 0;
   lastHeld = held;
 }
 
-// One bar of the live lane, in order: record the close, sync the
-// tranches, guard the drawdown, then sell at the top of the band or
-// buy at the bottom of it.
-function raceTrade(s: BarsState, bar: Batch['bars'][number]): OrderInput[] {
-  const closePx = Number(bar.c);
-  closeTrail.push(closePx);
+// One bar of the live lane, in order: log the close, count the
+// fills, check the drawdown brake, then sell at the band's top or
+// buy at its bottom.
+function liveTrade(s: BarsState, bar: Batch['bars'][number]): OrderInput[] {
+  const px = Number(bar.c);
+  closeTrail.push(px);
   const held = heldQty(s);
-  syncTranches(held);
-  // The drawdown is read once per bar and shared by the flat check
-  // below and the no-new-buys check inside the entry leg.
-  const dd = drawdownBps(s);
-  if (dd >= LIVE.flatBps) {
+  countFills(held);
+  // The drawdown is measured once per bar and shared by the flatten
+  // check below and the no-new-buys check in the entry leg.
+  const drop = peakDrawdownBps(s);
+  if (drop >= LIVE.flatBps) {
     stopped = true;
     if (held > 0n) return [sellOrder(held)];
     return [] as OrderInput[];
   }
   if (stopped) return [] as OrderInput[];
   if (barNo < LIVE.warmBars) return [] as OrderInput[];
-  const avg = bandAverage();
-  if (avg === 0) return [] as OrderInput[];
-  const top = (avg * (10_000 + LIVE.bandBps)) / 10_000;
-  const bottom = (avg * (10_000 - LIVE.bandBps)) / 10_000;
-  if (held > 0n && closePx >= top) {
-    // Sell one tranche back: the position split evenly, except the
-    // last tranche, which takes everything left.
-    const out = sellQty(s, held, closePx);
+  const mid = liveSma();
+  if (mid === 0) return [] as OrderInput[];
+  const sellLine = (mid * (10_000 + LIVE.bandBps)) / 10_000;
+  const buyLine = (mid * (10_000 - LIVE.bandBps)) / 10_000;
+  if (held > 0n && px >= sellLine) {
+    // Offer one tranche back: the book split evenly, except the
+    // final tranche, which takes everything that is left.
+    const out = sellUnits(s, held, px);
     if (out <= 0n) return [] as OrderInput[];
     return [sellOrder(out)];
   }
-  if (closePx <= bottom) {
-    // Buy one tranche at the bottom of the band, but never while the
-    // open book sits further underwater than the block line: losers
-    // are not averaged down.
+  if (px <= buyLine) {
+    // Take one tranche at the band's bottom, but never while the
+    // open book is deeper underwater than the block line: losers
+    // do not get averaged down.
     if (tranches >= LIVE.maxTranches) return [] as OrderInput[];
-    if (dd >= LIVE.haltBps) return [] as OrderInput[];
-    if (held > 0n && bookPnlBps(s) < -LIVE.blockBps) return [] as OrderInput[];
+    if (drop >= LIVE.haltBps) return [] as OrderInput[];
+    if (held > 0n && bookGainBps(s) < -LIVE.blockBps) return [] as OrderInput[];
     const spend = BigInt(LIVE.trancheUsd) * 1_000_000n;
     if (spend > s.cash) return [] as OrderInput[];
     return [buyOrder(spend)];
@@ -240,7 +243,7 @@ function handleBatch(s: BarsState, batch: Batch): OrderInput[] {
   if (bar === undefined) return [] as OrderInput[];
   barNo += 1;
   if (usePlan) return devTrade(s, bar.t);
-  return raceTrade(s, bar);
+  return liveTrade(s, bar);
 }
 
 await runBars({ onHello: greet, onBatch: handleBatch });
