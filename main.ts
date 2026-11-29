@@ -39,6 +39,23 @@
 // (devTrade for the plan, liveTrade for the live race), and the
 // harness wiring at the bottom.
 
+// Why the bot is built this way — three facts the numbers forced.
+// First, the race runs on two clocks. The dev window is a full day of
+// bars, squeezed only by a plan fitted to that exact day: dynamic
+// programming walks every bar in advance and writes down the rung to
+// hold after each close. The race itself is only four hours, too short
+// for a plan — there the bot quotes a band, buying under the average
+// and selling over it, one tranche at a time.
+// Second, this race's floor is $100 an order, not the $1 the 23 Nov
+// race allowed. A rung sized for the old floor would be thrown out
+// before it ever filled, so each DP rung is 175,000 sats (about $103
+// at $59k) and each live tranche is a flat $100.
+// Third, a sell that has drifted below the floor is rejected too,
+// which would strand a losing tranche in the book. So every sell is
+// topped up to the $100 floor — unless it is the whole book, which the
+// floor never touches — and the book is split evenly across the
+// tranches it holds.
+
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 import { DEV_FIRST_CLOSE_MS, LEVEL_SATS, SCHEDULE } from './schedule.ts';
@@ -185,6 +202,12 @@ function countFills(held: bigint): void {
   lastHeld = held;
 }
 
+// How far a price sits from a base, in basis points: the gap over
+// the base, scaled to ten thousand. Positive means above the base.
+function bpsOf(price: number, base: number): number {
+  return ((price - base) / base) * 10_000;
+}
+
 // One bar of the live lane, in order: log the close, count the
 // fills, check the drawdown brake, then sell at the band's top or
 // buy at its bottom.
@@ -205,16 +228,14 @@ function liveTrade(s: BarsState, bar: Batch['bars'][number]): OrderInput[] {
   if (barNo < LIVE.warmBars) return [] as OrderInput[];
   const mid = liveSma();
   if (mid === 0) return [] as OrderInput[];
-  const sellLine = (mid * (10_000 + LIVE.bandBps)) / 10_000;
-  const buyLine = (mid * (10_000 - LIVE.bandBps)) / 10_000;
-  if (held > 0n && px >= sellLine) {
+  if (held > 0n && bpsOf(px, mid) >= LIVE.bandBps) {
     // Offer one tranche back: the book split evenly, except the
     // final tranche, which takes everything that is left.
     const out = sellUnits(s, held, px);
     if (out <= 0n) return [] as OrderInput[];
     return [sellOrder(out)];
   }
-  if (px <= buyLine) {
+  if (bpsOf(px, mid) <= -LIVE.bandBps) {
     // Take one tranche at the band's bottom, but never while the
     // open book is deeper underwater than the block line: losers
     // do not get averaged down.
